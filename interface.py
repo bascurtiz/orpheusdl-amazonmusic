@@ -400,8 +400,12 @@ class ModuleInterface:
         if mobile_session.credentials.access_token_expired:
             try:
                 mobile_session.refresh_access_token()
-            except httpx.HTTPError as he:
+            except httpx.HTTPStatusError as he:
+                status_code = he.response.status_code if he.response is not None else 0
                 LOGGER.error(he)
+                # Transient rate limits or 5xx responses do not mean the device was revoked.
+                if status_code not in (400, 401, 403):
+                    raise
                 self.print(
                     f"{module_information.service_name}: "
                     f"This account (name: {mobile_session.credentials.customer_info.get('name', 'Unknown user')}, "
@@ -412,6 +416,8 @@ class ModuleInterface:
                     self.update_cached_credentials(credentials, remove_arg_credentials=True)
                     self.print(f"{module_information.service_name}: Deleted from cache as per your settings.")
                     return
+                if not sys.stdin or not sys.stdin.isatty():
+                    raise RuntimeError("Amazon Music session expired or revoked; re-run login interactively.") from he
                 while True:
                     user_input = input(
                         f"{module_information.service_name}: "
@@ -428,7 +434,10 @@ class ModuleInterface:
                     else:
                         self.print(f"{module_information.service_name}: Invalid input, please try again.")
                         continue
-
+            except httpx.HTTPError as he:
+                LOGGER.error(he)
+                # Network/timeout error during refresh: keep cached session intact.
+                raise
             else:
                 self.update_cached_credentials(mobile_session.credentials)
 
