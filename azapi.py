@@ -160,7 +160,16 @@ class AmazonMusicMobileAPI:
         )
 
         # Authorize device for usage on Amazon Music
-        auth_device_resp = dict(inst.authorize_device(device_serial=serial).json())
+        auth_raw = inst.authorize_device(device_serial=serial)
+        if auth_raw.status_code != 200:
+            raise ValueError(
+                f"Device authorization failed ({auth_raw.status_code}): {auth_raw.text[:500]}"
+            )
+        auth_device_resp = dict(auth_raw.json())
+        if "device" not in auth_device_resp or "customerId" not in auth_device_resp["device"]:
+            raise ValueError(
+                f"Device authorization rejected (check registered device limit): {auth_device_resp}"
+            )
         inst.credentials.customer_id = auth_device_resp["device"]["customerId"]
 
         # TODO add a check if too many devices are registered, and if so, notify the user and add a way to remove devices via a prompt
@@ -1019,8 +1028,13 @@ class AmazonMusicMobileAPI:
 
         resp = httpx.post(f"https://api.amazon.{selected_region.domain_tld}/auth/register", json=body)
 
-        LOGGER.debug(json.dumps(resp.json(), indent=4))
-        resp_json = resp.json()
+        try:
+            resp_json = resp.json()
+        except ValueError as exc:
+            raise ValueError(
+                f"Amazon register returned non-JSON response ({resp.status_code}): {resp.text[:500]}"
+            ) from exc
+        LOGGER.debug(json.dumps(resp_json, indent=4))
         if resp.status_code != 200:
             raise ValueError(resp_json)
 
@@ -1037,7 +1051,7 @@ class AmazonMusicMobileAPI:
             key = RSA.import_key(base64.b64decode(str(device_private_key)))
             device_private_key = rsa.PrivateKey.load_pkcs1(key.export_key("PEM"))
         else:
-            key = rsa.PrivateKey.load_pkcs1(device_private_key)
+            device_private_key = rsa.PrivateKey.load_pkcs1(device_private_key)
 
         store_authentication_cookie = tokens["store_authentication_cookie"]
         access_token = tokens["bearer"]["access_token"]
@@ -1178,13 +1192,30 @@ class AmazonMusicMobileAPI:
                 "source_token_type": "refresh_token",
             }
 
-            resp = self.post(
-                f"https://api.amazon.{self.credentials.account_region.domain_tld}/auth/token",
-                data=body,
-                sign=False,
-            )
-            resp_dict = resp.json()
-            resp.raise_for_status()
+            transient_statuses = {429, 500, 502, 503, 504}
+            last_exc: typing.Optional[Exception] = None
+            resp_dict: typing.Optional[dict] = None
+            for attempt in range(3):
+                try:
+                    resp = self.post(
+                        f"https://api.amazon.{self.credentials.account_region.domain_tld}/auth/token",
+                        data=body,
+                        sign=False,
+                    )
+                    if resp.status_code in transient_statuses and attempt < 2:
+                        time.sleep(2 ** attempt)
+                        continue
+                    resp.raise_for_status()
+                    resp_dict = resp.json()
+                    break
+                except httpx.RequestError as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        time.sleep(2 ** attempt)
+                        continue
+                    raise
+            if resp_dict is None:
+                raise last_exc or RuntimeError("Failed to refresh access token")
 
             expires = datetime.utcnow() + timedelta(
                 seconds=int(resp_dict["expires_in"])
@@ -1339,16 +1370,22 @@ class AmazonMusicMobileAPI:
         if not callback_url or not str(callback_url).strip():
             raise ValueError("Amazon Music login cancelled: no callback URL provided.")
 
-        response_url = httpx.URL(str(callback_url).strip())
-        parsed_url = parse_qs(response_url.query.decode())
+        cleaned = str(callback_url).strip().strip('"').strip("'").replace("\n", "").replace("\r", "")
+        if cleaned.startswith("http://") or cleaned.startswith("https://"):
+            response_url = httpx.URL(cleaned)
+            parsed_url = parse_qs(response_url.query.decode())
 
-        if "openid.oa2.authorization_code" not in parsed_url:
-            raise ValueError(
-                "Amazon Music login failed: pasted URL does not contain an authorization code.\n"
-                "Copy the full address bar URL from the page shown right after login (maplanding)."
-            )
+            if "openid.oa2.authorization_code" not in parsed_url:
+                raise ValueError(
+                    "Amazon Music login failed: pasted URL does not contain an authorization code.\n"
+                    "Copy the full address bar URL from the page shown right after login (maplanding)."
+                )
 
-        authorization_code = parsed_url["openid.oa2.authorization_code"][0]
+            authorization_code = parsed_url["openid.oa2.authorization_code"][0]
+        elif " " not in cleaned and len(cleaned) >= 10:
+            authorization_code = cleaned
+        else:
+            raise ValueError("Amazon Music login failed: invalid callback URL or authorization code.")
         return authorization_code
 
 
